@@ -1,0 +1,97 @@
+name: Build Multi-AI Companion APK from zip
+
+on:
+  push:
+    paths:
+      - "MultiAICompanion13.zip"
+      - ".github/workflows/build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Unzip the project
+        run: |
+          if [ ! -f MultiAICompanion13.zip ]; then
+            echo "::error::MultiAICompanion13.zip is not in the top folder of the repository."
+            exit 1
+          fi
+          rm -rf "$RUNNER_TEMP/src"
+          mkdir -p "$RUNNER_TEMP/src"
+          unzip -q MultiAICompanion13.zip -d "$RUNNER_TEMP/src"
+          settings=$(find "$RUNNER_TEMP/src" \( -name settings.gradle.kts -o -name settings.gradle \) | head -n 1)
+          if [ -z "$settings" ]; then
+            echo "::error::settings.gradle(.kts) is not inside the zip."
+            exit 1
+          fi
+          echo "PROJECT=$(dirname "$settings")" >> "$GITHUB_ENV"
+
+      - name: Use a Maven Central mirror (avoids HTTP 429)
+        run: |
+          cat > "$RUNNER_TEMP/mirror.init.gradle" <<'INIT'
+          beforeSettings { settings ->
+            settings.pluginManagement.repositories {
+              maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
+            }
+            settings.dependencyResolutionManagement.repositories {
+              maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
+            }
+          }
+          INIT
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android platform
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+          cache-disabled: true
+
+      - name: Build (retries on network errors)
+        run: |
+          opts="-Dorg.gradle.internal.http.connectionTimeout=120000 \
+                -Dorg.gradle.internal.http.socketTimeout=120000 \
+                -Dorg.gradle.internal.repository.max.retries=10 \
+                -Dorg.gradle.internal.repository.initial.backoff=2000"
+          for attempt in 1 2 3; do
+            echo "::group::Build attempt $attempt"
+            if gradle -I "$RUNNER_TEMP/mirror.init.gradle" -p "$PROJECT" :app:assembleDebug --no-daemon --stacktrace $opts; then
+              echo "::endgroup::"
+              exit 0
+            fi
+            echo "::endgroup::"
+            echo "Attempt $attempt failed, waiting before retrying..."
+            sleep $((attempt * 30))
+          done
+          echo "::error::The build failed 3 times. Find the first 'What went wrong' or 'e:' line in the logs."
+          exit 1
+
+      - name: Collect the APK
+        run: |
+          mkdir -p output
+          cp "$PROJECT/app/build/outputs/apk/debug/app-debug.apk" output/MultiAICompanion.apk
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MultiAICompanion-APK
+          path: output/MultiAICompanion.apk
+          if-no-files-found: error
